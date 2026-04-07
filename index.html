@@ -150,6 +150,11 @@
     const loadData1Btn = document.getElementById('loadData1Btn');
     const loadData2Btn = document.getElementById('loadData2Btn');
     const loadData3Btn = document.getElementById('loadData3Btn');
+    const sourceButtons = [
+      { file: 'data1.json', btn: loadData1Btn },
+      { file: 'data2.json', btn: loadData2Btn },
+      { file: 'data3.json', btn: loadData3Btn },
+    ];
 
     const ROW_HEIGHT = 20;
     const TEXT_PADDING = 4;
@@ -167,6 +172,43 @@
 
     function setStatus(text) {
       statusEl.textContent = text;
+    }
+
+    function formatBytes(bytes) {
+      const value = Number(bytes);
+      if (!Number.isFinite(value) || value < 0) return '?';
+      if (value >= 1024 * 1024 * 1024) return `${(value / (1024 * 1024 * 1024)).toFixed(2)}GB`;
+      if (value >= 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(1)}MB`;
+      if (value >= 1024) return `${(value / 1024).toFixed(1)}KB`;
+      return `${Math.round(value)}B`;
+    }
+
+    async function resolveFileSize(fileName) {
+      try {
+        const headRes = await fetch(`./${fileName}`, { method: 'HEAD', cache: 'no-store' });
+        const contentLength = headRes.headers.get('content-length');
+        if (headRes.ok && contentLength) {
+          const size = Number(contentLength);
+          if (Number.isFinite(size) && size > 0) return size;
+        }
+      } catch (_) {
+      }
+
+      try {
+        const res = await fetch(`./${fileName}`, { cache: 'no-store' });
+        if (!res.ok) return null;
+        const blob = await res.blob();
+        return blob.size;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    async function annotateSourceButtons() {
+      for (const item of sourceButtons) {
+        const size = await resolveFileSize(item.file);
+        item.btn.textContent = `加载 ${item.file} (${formatBytes(size)})`;
+      }
     }
 
     function buildModel(json) {
@@ -571,6 +613,7 @@
       }
     });
 
+    annotateSourceButtons();
     loadDataFile('data3.json');
   </script>
 </body>
