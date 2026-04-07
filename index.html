@@ -185,20 +185,10 @@
 
     async function resolveFileSize(fileName) {
       try {
-        const headRes = await fetch(`./${fileName}`, { method: 'HEAD', cache: 'no-store' });
-        const contentLength = headRes.headers.get('content-length');
-        if (headRes.ok && contentLength) {
-          const size = Number(contentLength);
-          if (Number.isFinite(size) && size > 0) return size;
-        }
-      } catch (_) {
-      }
-
-      try {
         const res = await fetch(`./${fileName}`, { cache: 'no-store' });
         if (!res.ok) return null;
-        const blob = await res.blob();
-        return blob.size;
+        const buf = await res.arrayBuffer();
+        return buf.byteLength;
       } catch (_) {
         return null;
       }
