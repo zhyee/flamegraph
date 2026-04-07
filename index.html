@@ -1,0 +1,577 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Flamegraph Viewer</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #111827;
+      --text: #e5e7eb;
+      --subtext: #9ca3af;
+      --accent: #22c55e;
+      --border: #1f2937;
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      background: radial-gradient(circle at top, #111827 0%, #0b1020 45%, #050814 100%);
+      color: var(--text);
+      min-height: 100vh;
+    }
+
+    .page {
+      max-width: 1280px;
+      margin: 0 auto;
+      padding: 18px;
+    }
+
+    .toolbar {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      align-items: center;
+      background: color-mix(in srgb, var(--panel) 90%, transparent);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px;
+      margin-bottom: 12px;
+      position: sticky;
+      top: 10px;
+      backdrop-filter: blur(6px);
+      z-index: 5;
+    }
+
+    .toolbar button,
+    .toolbar select,
+    .toolbar input[type="file"]::file-selector-button {
+      border: 1px solid #334155;
+      background: #111827;
+      color: var(--text);
+      border-radius: 8px;
+      padding: 8px 12px;
+      cursor: pointer;
+    }
+
+    .toolbar button:hover,
+    .toolbar select:hover,
+    .toolbar input[type="file"]::file-selector-button:hover {
+      border-color: #64748b;
+    }
+
+    .toolbar .status {
+      color: var(--subtext);
+      font-size: 13px;
+      margin-left: auto;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 480px;
+    }
+
+    .toolbar select {
+      max-width: 320px;
+    }
+
+    .chart-wrap {
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: auto;
+      background: color-mix(in srgb, var(--panel) 90%, transparent);
+      min-height: 320px;
+      position: relative;
+    }
+
+    #chart {
+      display: block;
+      width: 100%;
+      min-height: 320px;
+    }
+
+    #tooltip {
+      position: fixed;
+      pointer-events: none;
+      background: rgba(2, 6, 23, 0.95);
+      border: 1px solid #334155;
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 12px;
+      color: #f8fafc;
+      line-height: 1.4;
+      max-width: 540px;
+      white-space: normal;
+      opacity: 0;
+      transition: opacity 120ms ease;
+      z-index: 10;
+    }
+
+    .help {
+      font-size: 12px;
+      color: var(--subtext);
+      margin: 10px 2px 0;
+    }
+  </style>
+</head>
+<body>
+  <div class="page">
+    <div class="toolbar">
+      <button id="loadData1Btn">加载 data1.json</button>
+      <button id="loadData2Btn">加载 data2.json</button>
+      <button id="loadData3Btn">加载 data3.json</button>
+      <select id="leafSelect">
+        <option value="__ALL__">全部叶子节点</option>
+      </select>
+      <input id="fileInput" type="file" accept="application/json" />
+      <button id="resetZoomBtn" disabled>重置缩放</button>
+      <span class="status" id="status">等待加载数据...</span>
+    </div>
+
+    <div class="chart-wrap">
+      <canvas id="chart"></canvas>
+    </div>
+
+    <p class="help">操作：鼠标悬浮查看详情，点击节点放大，点击“重置缩放”返回根节点。可通过上方按钮在 <code>data1.json</code>、<code>data2.json</code>、<code>data3.json</code> 间切换，也可通过下拉框选择叶子节点仅显示其调用路径；默认加载 <code>data3.json</code>。若浏览器禁止 file:// 下 fetch，请在目录执行 <code>python3 -m http.server 8000</code> 再访问。</p>
+  </div>
+
+  <div id="tooltip"></div>
+
+  <script>
+    const canvas = document.getElementById('chart');
+    const ctx = canvas.getContext('2d');
+    const tooltip = document.getElementById('tooltip');
+    const statusEl = document.getElementById('status');
+    const resetZoomBtn = document.getElementById('resetZoomBtn');
+    const fileInput = document.getElementById('fileInput');
+    const leafSelect = document.getElementById('leafSelect');
+    const loadData1Btn = document.getElementById('loadData1Btn');
+    const loadData2Btn = document.getElementById('loadData2Btn');
+    const loadData3Btn = document.getElementById('loadData3Btn');
+
+    const ROW_HEIGHT = 20;
+    const TEXT_PADDING = 4;
+    const MIN_DRAW_WIDTH = 0.5;
+
+    let model = null;
+    let sourceRoot = null;
+    let filteredRoot = null;
+    let activeLeafName = '__ALL__';
+    let activeSourceName = 'data3.json';
+    let currentRoot = null;
+    let zoomStack = [];
+    let hitRects = [];
+    let hovered = null;
+
+    function setStatus(text) {
+      statusEl.textContent = text;
+    }
+
+    function buildModel(json) {
+      const content = json && json.content;
+      if (!content || !Array.isArray(content.fields) || !Array.isArray(content.rootFrame)) {
+        throw new Error('JSON 结构不符合预期：缺少 content.fields 或 content.rootFrame');
+      }
+
+      const idx = {};
+      content.fields.forEach((name, i) => {
+        idx[name] = i;
+      });
+
+      const required = ['value', 'subFrames'];
+      for (const name of required) {
+        if (!(name in idx)) {
+          throw new Error(`JSON fields 缺少必要字段: ${name}`);
+        }
+      }
+
+      return { idx, root: content.rootFrame, profileType: content.type || 'unknown' };
+    }
+
+    function nodeValue(node) {
+      const v = Number(node[model.idx.value]);
+      return Number.isFinite(v) && v > 0 ? v : 0;
+    }
+
+    function nodeChildren(node) {
+      const children = node[model.idx.subFrames];
+      return Array.isArray(children) ? children : [];
+    }
+
+    function nodeName(node) {
+      const iPrint = model.idx.printString;
+      const iMethod = model.idx.methodName;
+      const printString = iPrint !== undefined ? node[iPrint] : '';
+      const methodName = iMethod !== undefined ? node[iMethod] : '';
+      return (printString || methodName || '<unknown>').toString();
+    }
+
+    function nodePercent(node) {
+      if (!currentRoot) return '-';
+      const base = nodeValue(currentRoot);
+      return base > 0 ? `${(nodeValue(node) * 100 / base).toFixed(2)}%` : '-';
+    }
+
+    function nodeQuantity(node) {
+      const iQuantity = model.idx.quantity;
+      const q = iQuantity !== undefined ? node[iQuantity] : null;
+      if (q !== null && q !== undefined && q !== '') return String(q);
+      return `${nodeValue(node).toFixed(2)} ${Array.isArray(node[model.idx.unit]) ? node[model.idx.unit][1] || '' : ''}`.trim();
+    }
+
+    function formatQuantity(value) {
+      const v = Number(value);
+      if (!Number.isFinite(v) || v <= 0) return '0';
+      if (v >= 1_000_000) {
+        return `${(v / 1_000_000).toFixed(2).replace(/\.00$/, '')}s`;
+      }
+      if (v >= 1_000) {
+        const ms = v / 1_000;
+        const rounded = Math.round(ms);
+        return Math.abs(ms - rounded) < 1e-9 ? `${rounded}ms` : `${ms.toFixed(1).replace(/\.0$/, '')}ms`;
+      }
+      return `${Math.round(v)}μs`;
+    }
+
+    function hashColor(name, depth) {
+      let h = 2166136261;
+      for (let i = 0; i < name.length; i++) {
+        h ^= name.charCodeAt(i);
+        h += (h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24);
+      }
+      const hue = Math.abs(h) % 360;
+      const sat = 58 + (depth % 4) * 8;
+      const light = 40 + (Math.abs(h >> 5) % 18);
+      return `hsl(${hue} ${sat}% ${light}%)`;
+    }
+
+    function maxDepth(node) {
+      const children = nodeChildren(node);
+      if (!children.length) return 0;
+      let m = 0;
+      for (const child of children) {
+        m = Math.max(m, 1 + maxDepth(child));
+      }
+      return m;
+    }
+
+    function collectUniqueLeafNames(rootNode) {
+      const uniq = new Set();
+      const stack = [rootNode];
+      while (stack.length) {
+        const node = stack.pop();
+        const children = nodeChildren(node);
+        if (!children.length) {
+          uniq.add(nodeName(node));
+          continue;
+        }
+        for (const child of children) stack.push(child);
+      }
+      return Array.from(uniq).sort((a, b) => a.localeCompare(b));
+    }
+
+    function cloneNodeForFilter(node, children, newValue) {
+      const cloned = node.slice();
+      cloned[model.idx.subFrames] = children;
+      cloned[model.idx.value] = newValue;
+      if (model.idx.quantity !== undefined) {
+        cloned[model.idx.quantity] = formatQuantity(newValue);
+      }
+      if (model.idx.percent !== undefined) {
+        const base = sourceRoot ? nodeValue(sourceRoot) : 0;
+        cloned[model.idx.percent] = base > 0 ? (newValue * 100 / base) : 0;
+      }
+      return cloned;
+    }
+
+    function filterTreeByLeafName(node, targetLeafName) {
+      const children = nodeChildren(node);
+      if (!children.length) {
+        if (nodeName(node) !== targetLeafName) return null;
+        return cloneNodeForFilter(node, [], nodeValue(node));
+      }
+
+      const kept = [];
+      let total = 0;
+      for (const child of children) {
+        const filtered = filterTreeByLeafName(child, targetLeafName);
+        if (!filtered) continue;
+        kept.push(filtered);
+        total += nodeValue(filtered);
+      }
+      if (!kept.length) return null;
+      return cloneNodeForFilter(node, kept, total);
+    }
+
+    function refreshLeafSelect(rootNode, keepCurrent) {
+      const names = collectUniqueLeafNames(rootNode);
+      const prev = keepCurrent ? activeLeafName : '__ALL__';
+      const frag = document.createDocumentFragment();
+      const allOpt = document.createElement('option');
+      allOpt.value = '__ALL__';
+      allOpt.textContent = `全部叶子节点 (${names.length})`;
+      frag.appendChild(allOpt);
+      for (const name of names) {
+        const opt = document.createElement('option');
+        opt.value = name;
+        opt.textContent = name;
+        frag.appendChild(opt);
+      }
+      leafSelect.innerHTML = '';
+      leafSelect.appendChild(frag);
+      const hasPrev = prev !== '__ALL__' && names.includes(prev);
+      activeLeafName = hasPrev ? prev : '__ALL__';
+      leafSelect.value = activeLeafName;
+    }
+
+    function applyLeafFilterAndRender() {
+      if (!sourceRoot) return;
+      filteredRoot = activeLeafName === '__ALL__'
+        ? sourceRoot
+        : filterTreeByLeafName(sourceRoot, activeLeafName);
+
+      zoomStack = [];
+      hovered = null;
+      hideTooltip();
+
+      if (!filteredRoot) {
+        currentRoot = null;
+        resizeCanvas(320);
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        hitRects = [];
+        setStatus(`未找到叶子节点: ${activeLeafName}`);
+        resetZoomBtn.disabled = true;
+        return;
+      }
+
+      currentRoot = filteredRoot;
+      drawFlame();
+    }
+
+    function resizeCanvas(heightPx) {
+      const dpr = window.devicePixelRatio || 1;
+      const displayWidth = Math.max(600, canvas.parentElement.clientWidth - 2);
+      const displayHeight = Math.max(320, Math.ceil(heightPx));
+
+      canvas.style.width = `${displayWidth}px`;
+      canvas.style.height = `${displayHeight}px`;
+      canvas.width = Math.floor(displayWidth * dpr);
+      canvas.height = Math.floor(displayHeight * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+
+    function drawLabel(text, x, y, w) {
+      if (w < 16) return;
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(x, y, w, ROW_HEIGHT - 1);
+      ctx.clip();
+
+      ctx.fillStyle = 'rgba(5, 10, 20, 0.72)';
+      ctx.font = '12px ui-sans-serif, sans-serif';
+      let label = text;
+      const maxWidth = w - TEXT_PADDING * 2;
+      if (ctx.measureText(label).width > maxWidth) {
+        while (label.length > 1 && ctx.measureText(label + '...').width > maxWidth) {
+          label = label.slice(0, -1);
+        }
+        label += '...';
+      }
+      ctx.fillText(label, x + TEXT_PADDING, y + ROW_HEIGHT - 6);
+      ctx.restore();
+    }
+
+    function drawFlame() {
+      if (!currentRoot) return;
+
+      const rootValue = nodeValue(currentRoot);
+      if (rootValue <= 0) {
+        setStatus('根节点 value 为 0，无法绘制');
+        return;
+      }
+
+      const depth = maxDepth(currentRoot);
+      const chartHeight = (depth + 1) * ROW_HEIGHT + 8;
+      resizeCanvas(chartHeight);
+
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      hitRects = [];
+
+      const totalWidth = canvas.clientWidth;
+
+      const stack = [{ node: currentRoot, x: 0, depth: 0, width: totalWidth }];
+      while (stack.length) {
+        const { node, x, depth, width } = stack.pop();
+        if (width < MIN_DRAW_WIDTH) continue;
+
+        const y = depth * ROW_HEIGHT;
+        const name = nodeName(node);
+
+        ctx.fillStyle = hashColor(name, depth);
+        ctx.fillRect(x, y, width, ROW_HEIGHT - 1);
+
+        if (hovered && hovered.node === node) {
+          ctx.strokeStyle = '#f8fafc';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(x + 0.5, y + 0.5, Math.max(0, width - 1), ROW_HEIGHT - 2);
+        }
+
+        drawLabel(name, x, y, width);
+
+        hitRects.push({ x, y, w: width, h: ROW_HEIGHT - 1, node });
+
+        let childX = x;
+        const children = nodeChildren(node);
+        const parentValue = nodeValue(node);
+        if (parentValue <= 0 || !children.length) continue;
+
+        for (let i = children.length - 1; i >= 0; i--) {
+          const child = children[i];
+          const childValue = nodeValue(child);
+          if (childValue <= 0) continue;
+          const childWidth = width * (childValue / parentValue);
+          stack.push({ node: child, x: childX, depth: depth + 1, width: childWidth });
+          childX += childWidth;
+        }
+      }
+
+      const rootName = nodeName(currentRoot);
+      const leafLabel = activeLeafName === '__ALL__' ? '全部叶子' : `叶子: ${activeLeafName}`;
+      setStatus(`已加载: ${activeSourceName} | ${leafLabel} | root=${rootName} | value=${rootValue.toLocaleString()} | type=${model.profileType}`);
+      resetZoomBtn.disabled = zoomStack.length === 0;
+    }
+
+    function findNodeAt(px, py) {
+      for (let i = hitRects.length - 1; i >= 0; i--) {
+        const r = hitRects[i];
+        if (px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h) {
+          return r;
+        }
+      }
+      return null;
+    }
+
+    function showTooltip(node, clientX, clientY) {
+      const name = nodeName(node);
+      const val = nodeValue(node).toLocaleString();
+      const qty = nodeQuantity(node);
+      const percent = nodePercent(node);
+      const iThread = model.idx.threadName;
+      const thread = iThread !== undefined ? (node[iThread] || '-') : '-';
+
+      tooltip.innerHTML =
+        `<div><strong>${name.replace(/</g, '&lt;')}</strong></div>` +
+        `<div>Value: ${val}</div>` +
+        `<div>Quantity: ${String(qty).replace(/</g, '&lt;')}</div>` +
+        `<div>Percent: ${percent}</div>` +
+        `<div>Thread: ${String(thread).replace(/</g, '&lt;')}</div>`;
+
+      const pad = 12;
+      tooltip.style.left = `${clientX + pad}px`;
+      tooltip.style.top = `${clientY + pad}px`;
+      tooltip.style.opacity = '1';
+    }
+
+    function hideTooltip() {
+      tooltip.style.opacity = '0';
+    }
+
+    canvas.addEventListener('mousemove', (e) => {
+      const rect = canvas.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+      const hit = findNodeAt(x, y);
+
+      const nextHovered = hit ? hit : null;
+      if ((hovered && nextHovered && hovered.node !== nextHovered.node) || (!!hovered !== !!nextHovered)) {
+        hovered = nextHovered;
+        drawFlame();
+      }
+
+      if (hit) {
+        showTooltip(hit.node, e.clientX, e.clientY);
+      } else {
+        hideTooltip();
+      }
+    });
+
+    canvas.addEventListener('mouseleave', () => {
+      hovered = null;
+      hideTooltip();
+      drawFlame();
+    });
+
+    canvas.addEventListener('click', (e) => {
+      const rect = canvas.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+      const hit = findNodeAt(x, y);
+      if (!hit || hit.node === currentRoot) return;
+      zoomStack.push(currentRoot);
+      currentRoot = hit.node;
+      hovered = null;
+      hideTooltip();
+      drawFlame();
+    });
+
+    resetZoomBtn.addEventListener('click', () => {
+      if (!model) return;
+      currentRoot = filteredRoot || model.root;
+      zoomStack = [];
+      hovered = null;
+      hideTooltip();
+      drawFlame();
+    });
+
+    window.addEventListener('resize', () => {
+      if (model) drawFlame();
+    });
+
+    async function loadFromObject(json) {
+      model = buildModel(json);
+      sourceRoot = model.root;
+      refreshLeafSelect(sourceRoot, false);
+      applyLeafFilterAndRender();
+    }
+
+    async function loadDataFile(fileName) {
+      try {
+        activeSourceName = fileName;
+        setStatus(`正在加载 ${fileName} ...`);
+        const res = await fetch(`./${fileName}`, { cache: 'no-store' });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const json = await res.json();
+        await loadFromObject(json);
+      } catch (err) {
+        setStatus(`${fileName} 加载失败: ${err.message}`);
+      }
+    }
+
+    loadData1Btn.addEventListener('click', () => loadDataFile('data1.json'));
+    loadData2Btn.addEventListener('click', () => loadDataFile('data2.json'));
+    loadData3Btn.addEventListener('click', () => loadDataFile('data3.json'));
+    leafSelect.addEventListener('change', () => {
+      activeLeafName = leafSelect.value || '__ALL__';
+      applyLeafFilterAndRender();
+    });
+
+    fileInput.addEventListener('change', async (e) => {
+      const file = e.target.files && e.target.files[0];
+      if (!file) return;
+      try {
+        activeSourceName = file.name;
+        setStatus(`正在加载 ${file.name} ...`);
+        const text = await file.text();
+        const json = JSON.parse(text);
+        await loadFromObject(json);
+      } catch (err) {
+        setStatus(`文件加载失败: ${err.message}`);
+      }
+    });
+
+    loadDataFile('data3.json');
+  </script>
+</body>
+</html>
